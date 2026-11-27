@@ -17,6 +17,7 @@ ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 PORT = int(os.environ.get("PORT", "10000"))
 
 DATA_FILE = "data.json"
+SILENT_FILE = "silent.wav"
 
 
 def load_data():
@@ -105,6 +106,31 @@ def main_menu():
     ])
 
 
+async def ensure_silent_audio():
+    if os.path.exists(SILENT_FILE) and os.path.getsize(SILENT_FILE) > 0:
+        return SILENT_FILE
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=mono",
+            "-t",
+            "2",
+            SILENT_FILE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.communicate()
+        if os.path.exists(SILENT_FILE) and os.path.getsize(SILENT_FILE) > 0:
+            return SILENT_FILE
+    except Exception:
+        pass
+    return SILENT_FILE
+
+
 async def resolve_chat_target(client: Client, group_val):
     if isinstance(group_val, int):
         return group_val
@@ -148,23 +174,17 @@ async def mute_account_in_vc(calls: PyTgCalls, chat_id):
 
 
 async def join_vc_muted(calls: PyTgCalls, chat_id):
-    try:
-        stream = MediaStream(
-            media_path=None,
-            audio_parameters=AudioQuality.HIGH,
-        )
-        await calls.join_group_call(chat_id, stream)
-    except TypeError:
-        # fallback agar media_path argument alag tarah accept ho
-        stream = MediaStream(
-            audio_parameters=AudioQuality.HIGH,
-        )
-        await calls.join_group_call(chat_id, stream)
-
+    media_path = await ensure_silent_audio()
+    stream = MediaStream(
+        media_path,
+        audio_parameters=AudioQuality.HIGH,
+    )
+    await calls.join_group_call(chat_id, stream)
     await mute_account_in_vc(calls, chat_id)
 
 
 async def init_saved_accounts():
+    await ensure_silent_audio()
     data = load_data()
     for phone, session_str in data.get("accounts", {}).items():
         try:
