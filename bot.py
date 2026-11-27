@@ -1,11 +1,4 @@
 import asyncio
-
-# Python 3.14+ / Pyrogram event loop fix (pyrogram import se pehle zaroori)
-try:
-    asyncio.get_event_loop()
-except RuntimeError:
-    asyncio.set_event_loop(asyncio.new_event_loop())
-
 import json
 import os
 from aiohttp import web
@@ -14,10 +7,14 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from pytgcalls import PyTgCalls
 from pytgcalls.types import AudioQuality, MediaStream
 
-API_ID = int(os.environ.get("API_ID", "123456"))
-API_HASH = os.environ.get("API_HASH", "your_api_hash")
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "your_bot_token")
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "123456789"))
+# Explicit event loop setup (Python 3.14 compatibility ke liye)
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
+
+API_ID = int(os.environ.get("API_ID", "0"))
+API_HASH = os.environ.get("API_HASH", "").strip()
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 PORT = int(os.environ.get("PORT", "10000"))
 
 DATA_FILE = "data.json"
@@ -26,8 +23,11 @@ DATA_FILE = "data.json"
 def load_data():
     if not os.path.exists(DATA_FILE):
         return {"group_id": None, "accounts": {}}
-    with open(DATA_FILE, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(DATA_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"group_id": None, "accounts": {}}
 
 
 def save_data(data):
@@ -36,15 +36,24 @@ def save_data(data):
 
 
 controller_bot = Client(
-    "vc_controller_bot",
+    name="vc_controller_bot",
     api_id=API_ID,
     api_hash=API_HASH,
     bot_token=BOT_TOKEN,
+    in_memory=True,
 )
 
 user_clients = {}   # {phone: Client}
 call_clients = {}   # {phone: PyTgCalls}
 user_states = {}    # {admin_id: {"step": ..., "temp": ...}}
+
+
+def is_admin(_, __, update):
+    user = getattr(update, "from_user", None)
+    return bool(user and user.id == ADMIN_ID)
+
+
+admin_filter = filters.create(is_admin)
 
 
 def main_menu(data):
@@ -101,33 +110,42 @@ async def init_saved_accounts():
             await calls.start()
             user_clients[phone] = app
             call_clients[phone] = calls
+            print(f"[INIT] Account {phone} ready.")
         except Exception as e:
-            print(f"Account {phone} start error: {e}")
+            print(f"[INIT ERROR] Account {phone}: {e}")
 
 
-@controller_bot.on_message(filters.private & filters.command("start") & filters.user(ADMIN_ID))
+@controller_bot.on_message(filters.private & filters.command("start") & admin_filter)
 async def start_cmd(_, message):
+    print(f"[CMD] /start received from {message.from_user.id}")
     data = load_data()
     await message.reply_text(
-        "**Group VC Controller (Mic Mute Mode)**\nनीचे दिए गए बटन से अकाउंट और VC कंट्रोल करें:",
+        "**Group VC Controller (Mic Mute Mode)**\nसभी अकाउंट्स बिना आवाज़ (Mute) के VC में जॉइन होंगे:",
         reply_markup=main_menu(data),
     )
 
 
-@controller_bot.on_callback_query(filters.user(ADMIN_ID))
+@controller_bot.on_callback_query(admin_filter)
 async def cb_handler(_, query):
     data = load_data()
     cb = query.data
+    print(f"[CB] {cb} from {query.from_user.id}")
 
     if cb == "back_menu":
-        user_states.pop(ADMIN_ID, None)
+        temp = user_states.pop(ADMIN_ID, {}).get("temp", {})
+        temp_client = temp.get("client")
+        if temp_client:
+            try:
+                await temp_client.disconnect()
+            except Exception:
+                pass
         await query.message.edit_text(
             "**Group VC Controller (Mic Mute Mode)**\nमेनू चुनें:",
             reply_markup=main_menu(data),
         )
 
     elif cb == "set_group":
-        user_states[ADMIN_ID] = {"step": "await_group"}
+        user_states[ADMIN_ID] = {"step": "await_group", "temp": {}}
         await query.message.edit_text(
             "ग्रुप का **Chat ID** (जैसे `-1001234567890`) या **@username** भेजें:",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back", callback_data="back_menu")]]),
@@ -160,8 +178,7 @@ async def cb_handler(_, query):
         data["accounts"].pop(phone, None)
         save_data(data)
 
-        if phone in call_clients:
-            call_clients.pop(phone, None)
+        call_clients.pop(phone, None)
         if phone in user_clients:
             try:
                 await user_clients[phone].stop()
@@ -192,7 +209,7 @@ async def cb_handler(_, query):
                 joined += 1
                 await asyncio.sleep(2)
             except Exception as e:
-                print(f"Join failed for {phone}: {e}")
+                print(f"[JOIN ERROR] {phone}: {e}")
 
         await query.message.edit_text(
             f"**Start Complete:** {joined}/{len(call_clients)} अकाउंट्स म्यूट होकर VC में जॉइन हुए।",
@@ -213,7 +230,7 @@ async def cb_handler(_, query):
                 left += 1
                 await asyncio.sleep(1)
             except Exception as e:
-                print(f"Leave failed for {phone}: {e}")
+                print(f"[LEAVE ERROR] {phone}: {e}")
 
         await query.message.edit_text(
             f"**Stop Complete:** {left}/{len(call_clients)} अकाउंट्स VC से बाहर निकले।",
@@ -221,7 +238,7 @@ async def cb_handler(_, query):
         )
 
 
-@controller_bot.on_message(filters.private & filters.text & ~filters.command("start") & filters.user(ADMIN_ID))
+@controller_bot.on_message(filters.private & filters.text & ~filters.command("start") & admin_filter)
 async def text_flow(_, message):
     state = user_states.get(ADMIN_ID)
     if not state:
@@ -248,25 +265,33 @@ async def text_flow(_, message):
             api_hash=API_HASH,
             in_memory=True,
         )
-        await temp_client.connect()
-        sent = await temp_client.send_code(txt)
-        user_states[ADMIN_ID] = {
-            "step": "await_otp",
-            "temp": {
-                "phone": txt,
-                "client": temp_client,
-                "phone_code_hash": sent.phone_code_hash,
-            },
-        }
-        await message.reply_text("OTP भेज दिया गया है। अपना OTP लिखें:")
+        try:
+            await temp_client.connect()
+            sent = await temp_client.send_code(txt)
+            user_states[ADMIN_ID] = {
+                "step": "await_otp",
+                "temp": {
+                    "phone": txt,
+                    "client": temp_client,
+                    "phone_code_hash": sent.phone_code_hash,
+                },
+            }
+            await message.reply_text("OTP भेज दिया गया है। अपना OTP लिखें:")
+        except Exception as e:
+            try:
+                await temp_client.disconnect()
+            except Exception:
+                pass
+            user_states.pop(ADMIN_ID, None)
+            await message.reply_text(f"OTP भेजने में एरर: {e}", reply_markup=main_menu(data))
 
     elif step == "await_otp":
-        temp = state["temp"]
-        client = temp["client"]
-        phone = temp["phone"]
+        temp = state.get("temp", {})
+        client = temp.get("client")
+        phone = temp.get("phone")
         code = txt.replace(" ", "")
         try:
-            await client.sign_in(phone, temp["phone_code_hash"], code)
+            await client.sign_in(phone, temp.get("phone_code_hash"), code)
             session_str = await client.export_session_string()
             data["accounts"][phone] = session_str
             save_data(data)
@@ -286,13 +311,17 @@ async def text_flow(_, message):
                 state["step"] = "await_2fa"
                 await message.reply_text("2FA पासवर्ड भेजें:")
             else:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
                 user_states.pop(ADMIN_ID, None)
                 await message.reply_text(f"लॉगिन फ़ेल हुआ: {e}", reply_markup=main_menu(data))
 
     elif step == "await_2fa":
-        temp = state["temp"]
-        client = temp["client"]
-        phone = temp["phone"]
+        temp = state.get("temp", {})
+        client = temp.get("client")
+        phone = temp.get("phone")
         try:
             await client.check_password(txt)
             session_str = await client.export_session_string()
@@ -310,6 +339,10 @@ async def text_flow(_, message):
                 reply_markup=main_menu(load_data()),
             )
         except Exception as e:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
             user_states.pop(ADMIN_ID, None)
             await message.reply_text(f"2FA फ़ेल हुआ: {e}", reply_markup=main_menu(data))
 
@@ -330,10 +363,14 @@ async def start_web_server():
 async def main():
     await start_web_server()
     await controller_bot.start()
+    me = await controller_bot.get_me()
+    print(f"[BOT] Started as @{me.username} (ID: {me.id}) | ADMIN_ID={ADMIN_ID} | PORT={PORT}")
     await init_saved_accounts()
-    print(f"Running on port {PORT}...")
     await asyncio.Event().wait()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        loop.run_until_complete(main())
+    finally:
+        loop.close()
