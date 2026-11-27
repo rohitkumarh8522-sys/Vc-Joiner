@@ -46,10 +46,11 @@ controller_bot = Client(
     in_memory=True,
 )
 
-user_clients = {}    # {phone: Client}
-call_clients = {}    # {phone: PyTgCalls}
-vc_active_set = set()  # {phone} jo abhi VC me hain
-user_states = {}     # {admin_id: {"step": ..., "temp": ...}}
+user_clients = {}      # {phone: Client}
+call_clients = {}      # {phone: PyTgCalls}
+vc_active_set = set()    # {phone} jo abhi VC me hain
+user_states = {}       # {admin_id: {"step": ..., "temp": ...}}
+last_vc_errors = []    # akhiri join/leave errors
 
 
 def is_admin(_, __, update):
@@ -67,6 +68,11 @@ def format_panel_text(data):
     grp = data.get("group") or "Not Connected"
     delay = data.get("delay", 2)
 
+    err_section = ""
+    if last_vc_errors:
+        recent = "\n".join(f"• {item}" for item in last_vc_errors[-3:])
+        err_section = f"\n\n⚠️ **Last VC Errors:**\n{recent}"
+
     return (
         "✨ **VC Master Control Bot** ✨\n"
         "👤 **Panel:** Admin VC Controller\n"
@@ -74,6 +80,7 @@ def format_panel_text(data):
         f"📊 **Accounts:** {total_acc} (Ready: {ready_acc} | In VC: {in_vc_acc})\n"
         f"🔗 **Group:** `{grp}`\n"
         f"⚡ **Join Delay:** {delay}s | **Mode:** Mute Join"
+        f"{err_section}"
     )
 
 
@@ -104,17 +111,29 @@ async def resolve_chat_target(client: Client, group_val):
     s = str(group_val).strip()
     if s.lstrip("-").isdigit():
         return int(s)
+
+    target = s
     if "t.me/+" in s or "joinchat/" in s:
         try:
             chat = await client.join_chat(s)
             return chat.id
         except Exception:
-            return s
-    if "t.me/" in s:
+            target = s
+    elif "t.me/" in s:
         username = s.rstrip("/").split("/")[-1]
         if not username.startswith("+"):
-            return f"@{username}"
-    return s
+            target = f"@{username}"
+
+    try:
+        resolved = await client.resolve_peer(target)
+        if hasattr(resolved, "channel_id"):
+            return int(f"-100{resolved.channel_id}")
+        if hasattr(resolved, "chat_id"):
+            return -int(resolved.chat_id)
+    except Exception:
+        pass
+
+    return target
 
 
 async def mute_account_in_vc(calls: PyTgCalls, chat_id):
@@ -129,11 +148,19 @@ async def mute_account_in_vc(calls: PyTgCalls, chat_id):
 
 
 async def join_vc_muted(calls: PyTgCalls, chat_id):
-    silent_stream = MediaStream(
-        media_path=None,
-        audio_parameters=AudioQuality.HIGH,
-    )
-    await calls.join_group_call(chat_id, silent_stream)
+    try:
+        stream = MediaStream(
+            media_path=None,
+            audio_parameters=AudioQuality.HIGH,
+        )
+        await calls.join_group_call(chat_id, stream)
+    except TypeError:
+        # fallback agar media_path argument alag tarah accept ho
+        stream = MediaStream(
+            audio_parameters=AudioQuality.HIGH,
+        )
+        await calls.join_group_call(chat_id, stream)
+
     await mute_account_in_vc(calls, chat_id)
 
 
@@ -259,6 +286,7 @@ async def cb_handler(_, query):
             await query.answer("पहले कम से कम 1 अकाउंट Login करें!", show_alert=True)
             return
 
+        last_vc_errors.clear()
         await query.answer("सभी अकाउंट्स Mute होकर VC जॉइन कर रहे हैं...")
         delay_sec = data.get("delay", 2)
         joined = 0
@@ -272,7 +300,9 @@ async def cb_handler(_, query):
                 joined += 1
                 await asyncio.sleep(delay_sec)
             except Exception as e:
-                print(f"[JOIN ERROR] {phone}: {e}")
+                err_msg = f"{phone}: {type(e).__name__} - {e}"
+                last_vc_errors.append(err_msg)
+                print(f"[JOIN ERROR] {err_msg}")
 
         await query.answer(f"Join Done: {joined}/{len(call_clients)}", show_alert=True)
         await query.message.edit_text(format_panel_text(data), reply_markup=main_menu())
@@ -283,6 +313,7 @@ async def cb_handler(_, query):
             await query.answer("कोई ग्रुप कनेक्ट नहीं है।", show_alert=True)
             return
 
+        last_vc_errors.clear()
         await query.answer("सभी अकाउंट्स VC से लीव कर रहे हैं...")
         left = 0
 
@@ -295,7 +326,9 @@ async def cb_handler(_, query):
                 left += 1
                 await asyncio.sleep(1)
             except Exception as e:
-                print(f"[LEAVE ERROR] {phone}: {e}")
+                err_msg = f"{phone}: {type(e).__name__} - {e}"
+                last_vc_errors.append(err_msg)
+                print(f"[LEAVE ERROR] {err_msg}")
 
         await query.answer(f"Stop Done: {left}/{len(call_clients)}", show_alert=True)
         await query.message.edit_text(format_panel_text(data), reply_markup=main_menu())
