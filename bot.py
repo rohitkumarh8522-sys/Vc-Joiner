@@ -107,7 +107,7 @@ def main_menu():
 
 
 async def ensure_silent_audio():
-    if os.path.exists(SILENT_FILE) and os.path.getsize(SILENT_FILE) > 0:
+    if os.path.exists(SILENT_FILE) and os.path.getsize(SILENT_FILE) > 100:
         return SILENT_FILE
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -118,48 +118,46 @@ async def ensure_silent_audio():
             "-i",
             "anullsrc=r=48000:cl=mono",
             "-t",
-            "2",
+            "3",
+            "-acodec",
+            "pcm_s16le",
             SILENT_FILE,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
         await proc.communicate()
-        if os.path.exists(SILENT_FILE) and os.path.getsize(SILENT_FILE) > 0:
+        if os.path.exists(SILENT_FILE) and os.path.getsize(SILENT_FILE) > 100:
             return SILENT_FILE
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[FFMPEG ERROR] {e}")
     return SILENT_FILE
 
 
-async def resolve_chat_target(client: Client, group_val):
+async def prepare_group_target(client: Client, group_val):
     if isinstance(group_val, int):
         return group_val
+
     s = str(group_val).strip()
     if s.lstrip("-").isdigit():
         return int(s)
 
-    target = s
     if "t.me/+" in s or "joinchat/" in s:
         try:
             chat = await client.join_chat(s)
             return chat.id
         except Exception:
-            target = s
-    elif "t.me/" in s:
+            return s
+
+    if "t.me/" in s:
         username = s.rstrip("/").split("/")[-1]
         if not username.startswith("+"):
-            target = f"@{username}"
+            s = f"@{username}"
 
     try:
-        resolved = await client.resolve_peer(target)
-        if hasattr(resolved, "channel_id"):
-            return int(f"-100{resolved.channel_id}")
-        if hasattr(resolved, "chat_id"):
-            return -int(resolved.chat_id)
+        chat = await client.get_chat(s)
+        return chat.id
     except Exception:
-        pass
-
-    return target
+        return s
 
 
 async def mute_account_in_vc(calls: PyTgCalls, chat_id):
@@ -179,8 +177,27 @@ async def join_vc_muted(calls: PyTgCalls, chat_id):
         media_path,
         audio_parameters=AudioQuality.HIGH,
     )
-    await calls.join_group_call(chat_id, stream)
-    await mute_account_in_vc(calls, chat_id)
+
+    # py-tgcalls ke naye aur purane dono methods ke liye safe support
+    for method_name in ("play", "join_group_call", "join_call"):
+        fn = getattr(calls, method_name, None)
+        if callable(fn):
+            await fn(chat_id, stream)
+            await mute_account_in_vc(calls, chat_id)
+            return
+
+    raise AttributeError("No compatible join/play method found on PyTgCalls")
+
+
+async def leave_vc_call(calls: PyTgCalls, chat_id):
+    for method_name in ("leave_call", "leave_group_call"):
+        fn = getattr(calls, method_name, None)
+        if callable(fn):
+            try:
+                await fn(chat_id)
+                return
+            except Exception:
+                pass
 
 
 async def init_saved_accounts():
@@ -235,7 +252,7 @@ async def cb_handler(_, query):
     elif cb == "set_group":
         user_states[ADMIN_ID] = {"step": "await_group", "temp": {}}
         await query.message.edit_text(
-            "🔗 **Connect Group**\nग्रुप का **Chat ID** (`-100...`), **@username**, या **t.me लिंक** भेजें:",
+            "🔗 **Connect Group**\nप्राइवेट ग्रुप का **Chat ID** (`-100...`) या **t.me लिंक** भेजें:",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅ Back to Panel", callback_data="back_menu")]]),
         )
 
@@ -314,7 +331,7 @@ async def cb_handler(_, query):
         for phone, calls in call_clients.items():
             try:
                 app = user_clients.get(phone)
-                target = await resolve_chat_target(app, group_val) if app else group_val
+                target = await prepare_group_target(app, group_val) if app else group_val
                 await join_vc_muted(calls, target)
                 vc_active_set.add(phone)
                 joined += 1
@@ -340,8 +357,8 @@ async def cb_handler(_, query):
         for phone, calls in call_clients.items():
             try:
                 app = user_clients.get(phone)
-                target = await resolve_chat_target(app, group_val) if app else group_val
-                await calls.leave_group_call(target)
+                target = await prepare_group_target(app, group_val) if app else group_val
+                await leave_vc_call(calls, target)
                 vc_active_set.discard(phone)
                 left += 1
                 await asyncio.sleep(1)
