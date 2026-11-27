@@ -1,4 +1,11 @@
 import asyncio
+
+# Python 3.14+ / Pyrogram event loop fix (pyrogram import se pehle zaroori)
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 import json
 import os
 from aiohttp import web
@@ -59,7 +66,6 @@ def main_menu(data):
 
 
 async def mute_account_in_vc(calls: PyTgCalls, chat_id):
-    # माइक्रोफ़ोन म्यूट सुनिश्चित करने के लिए
     for method_name in ("mute_stream", "mute"):
         fn = getattr(calls, method_name, None)
         if callable(fn):
@@ -71,7 +77,6 @@ async def mute_account_in_vc(calls: PyTgCalls, chat_id):
 
 
 async def join_vc_muted(calls: PyTgCalls, chat_id):
-    # बिना किसी ऑडियो सोर्स/फ़ाइल के जॉइन करना ताकि कोई आवाज़ न जाए
     silent_stream = MediaStream(
         media_path=None,
         audio_parameters=AudioQuality.HIGH,
@@ -104,7 +109,7 @@ async def init_saved_accounts():
 async def start_cmd(_, message):
     data = load_data()
     await message.reply_text(
-        "**Group VC Controller (Mic Mute Mode)**\nसभी अकाउंट्स बिना आवाज़ (Mute) के VC में जॉइन होंगे:",
+        "**Group VC Controller (Mic Mute Mode)**\nनीचे दिए गए बटन से अकाउंट और VC कंट्रोल करें:",
         reply_markup=main_menu(data),
     )
 
